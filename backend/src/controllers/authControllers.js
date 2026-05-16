@@ -178,4 +178,20 @@ const logout = async (req, res) => {
   });
 };
 
-export { register, login, refreshToken, logout};
+const updateFcmToken = async (req, res, next) => {
+  try {
+    const { fcmToken } = req.validated.body;
+    await prisma.user.update({
+      where: { id: req.user.id },
+      data: { fcmToken },
+    });
+    return res.json({
+      success: true,
+      message: "FCM token kaydedildi.",
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export { register, login, refreshToken, logout, updateFcmToken };

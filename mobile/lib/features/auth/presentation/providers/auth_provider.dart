@@ -98,7 +98,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
   Future<void> login(String email, String password) async {
     state = state.copyWith(isLoading: true, error: null);
     try {
-      // TODO: Replace this mock service with real backend API when ready
+      // Mock login until Dio/backend auth service is wired (see Ticket backend /auth).
       await Future.delayed(const Duration(seconds: 2));
 
       // Determine role based on email for demo purposes

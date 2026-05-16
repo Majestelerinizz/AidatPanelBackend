@@ -2,6 +2,8 @@
 
 Türk apartman ve site yöneticileri için geliştirilmiş aidat yönetim platformunun backend API'si.
 
+**Güncel fiili endpoint ve env özeti:** [GUNCEL_BACKEND_OZET.md](./GUNCEL_BACKEND_OZET.md)
+
 ## 🚀 Hızlı Başlangıç
 
 ### Gereksinimler
@@ -43,7 +45,16 @@ npm run dev
 node index.js
 ```
 
-Sunucu `http://localhost:4200` adresinde çalışmaya başlayacak.
+6. **Test (smoke):**
+```bash
+npm test
+```
+
+7. **Üretim / dağıtım:** Ayrıntılar için `DEPLOY.md`.
+
+---
+
+Sunucu varsayılan olarak `http://localhost:2773` üzerinde dinler (`PORT` `.env` ile değiştirilebilir).
 
 ---
 

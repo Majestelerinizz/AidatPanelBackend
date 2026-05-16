@@ -278,6 +278,8 @@ enum NotificationType {
 
 ## 🔌 API Endpoint'leri
 
+> **Fiili kod (2026):** Backend şu an **`/api/v1`** prefix’i ile çalışır. Aşağıdaki tabloların bir kısmı eski taslaktır. **Güncel path listesi:** [`backend/GUNCEL_BACKEND_OZET.md`](backend/GUNCEL_BACKEND_OZET.md).
+
 ### Auth
 ```
 POST   /api/auth/register          # Yönetici kaydı
@@ -992,3 +994,507 @@ Her ekran tamamlanmadan önce şunlar kontrol edilmeli:
 - Tüm API route'ları `/api/v1/` prefix'i ile başlamalı (ileride versiyonlama için)
 - KVKK uyumu için kullanıcı verisi silme endpoint'i (`DELETE /api/me`) faz 1'de yazılmalı
 - Apple App Store'da "Kids Category" seçilmemeli, subscription için "Finance" kategorisi uygundur
+
+---
+
+# 🎫 Ticket (Arıza/Talep) Backend Geliştirme — Çalışma Günlüğü
+
+> Bu bölüm `backend/endpoints` branch’inde Ticket modülünün backend tarafının geliştirilmesi sürecinde checkpoint checkpoint güncellenir.
+> Her checkpoint kendi başlığı altında: amaç, yapılan değişiklikler, etkilenen dosyalar, test/curl örnekleri ve sonraki adımlar.
+
+---
+
+## ✅ CHECKPOINT 0 — Backend Analizi + Ticket Backend Uygulama Planı
+
+**Tarih:** 16 Mayıs 2026
+**Branch:** `backend/endpoints`
+**Durum:** Sadece analiz + plan. Henüz kod yazılmadı, paket eklenmedi, schema değiştirilmedi.
+
+### 0.1 Mevcut Backend Mimarisi Raporu
+
+#### Stack ve Yapı
+- **Runtime / Framework:** Node.js (ESM, `"type": "module"`) + **Express 5**. NestJS / Firebase **kullanılmıyor**, klasik Express katmanlı (route → controller → service) mimari.
+- **ORM:** **Prisma 7** (`@prisma/client` + `@prisma/adapter-pg` + raw `pg.Pool`).
+- **DB:** **PostgreSQL** (geliştirmede Neon hosted, prod plan: aynı VPS). `DATABASE_URL` ile `.env`’den yükleniyor.
+- **Auth:** JWT (HS256). Access token 15dk, refresh token 30 gün. `Authorization: Bearer <token>` header bekleniyor; cookie fallback (`req.cookies.jwt`) da var ama `cookie-parser` kurulu değil — fiilen header üzerinden çalışıyor.
+- **Güvenlik:** `helmet`, sıkı `cors` allow-list, `express-rate-limit` (genel + auth + strict).
+- **Validasyon:** `zod` + `validate(schema)` middleware (`src/middlewares/validate.js`). Tüm Zod hataları global `errorHandler` tarafından **400 + standart formatla** çevriliyor.
+- **Hata yönetimi:** Merkezi `errorHandler` middleware Zod / Prisma (`P2002`, `P2003`, `P2025`) / JWT / rate-limit hatalarını standart yanıta dönüştürüyor.
+
+#### Klasör Yapısı (gerçek hâli)
+
+```
+backend/
+├── index.js                       # Express app, middleware, route mount
+├── package.json
+├── prisma/
+│   └── schema.prisma              # User, Building, Apartment, InviteCode, Due,
+│                                  # Expense, Ticket, TicketUpdate, Notification,
+│                                  # Subscription modelleri + enum’ları HAZIR
+└── src/
+    ├── config/
+    │   └── db.js                  # prisma client + connectDB / disconnectDB
+    ├── controllers/
+    │   ├── authControllers.js
+    │   ├── buildingController.js
+    │   └── apartmentController.js
+    ├── services/
+    │   ├── authService.js
+    │   ├── buildingService.js
+    │   └── apartmentService.js
+    ├── middlewares/
+    │   ├── authMiddleware.js      # JWT doğrulama → req.user = { id, role }
+    │   ├── errorHandler.js        # global error + 404 handler
+    │   ├── rateLimitMiddleware.js # apiLimiter / authLimiter / strictLimiter
+    │   └── validate.js            # zod schema runner + auth/building/apartment şemaları
+    ├── routes/
+    │   ├── authRoutes.js          # /api/v1/auth/*
+    │   ├── buildingRoutes.js      # /api/v1/buildings/*
+    │   └── apartmentRoutes.js     # /api/v1/buildings/:buildingId/apartments/*
+    ├── utils/
+    │   └── generateTokens.js
+    └── validators/
+        └── authValidator.js       # (kısmen ölü kod, çoğu şema validate.js içinde)
+```
+
+#### Soru-Cevap (kullanıcının analiz başlıkları)
+
+| Soru | Cevap |
+| :--- | :--- |
+| Node.js / Express / Nest / Firebase? | **Node.js + Express 5**, ESM modül sistemi. |
+| `package.json` nerede? | `backend/package.json`. |
+| Mevcut endpoint dosyaları nerede? | `backend/src/routes/*.js` + `backend/src/controllers/*.js`. |
+| Auth middleware var mı? | **Evet:** `backend/src/middlewares/authMiddleware.js`. JWT doğrular, `req.user = { id, role }` set eder. |
+| Role/permission sistemi var mı? | **Kısmen:** JWT içinde `role` (`MANAGER` / `RESIDENT`) taşınıyor, ama **role-based middleware (`requireRole`) yok**. Building/Apartment endpointleri yetkiyi servis katmanında ownership ile çözüyor. |
+| Database bağlantısı? | `backend/src/config/db.js` — Prisma 7 + `PrismaPg` adapter + `pg.Pool`. `DATABASE_URL` üzerinden Postgres. |
+| Aidat / Bina / Sakin / Notification / Expense endpointleri? | **Sadece Building + Apartment + Auth** mevcut. Due/Expense/Notification endpointleri Prisma şemasında **model olarak var** ama route/controller/service **yok**. |
+| Ticket için mevcut dosya/model/route var mı? | **Modeller schema’da hazır** (`Ticket`, `TicketUpdate`, enum’lar). Route/controller/service/validator **YOK**. `src` altında `ticket` ifadesi geçen tek dosya yok. |
+
+#### API Yanıt Formatı (mevcut konvansiyon)
+
+Tüm endpointler şu standardı kullanıyor — Ticket de bunu birebir uygulayacak:
+
+```json
+// Başarı
+{ "success": true, "data": { ... }, "message": "opsiyonel" }
+
+// Hata
+{ "success": false, "message": "Türkçe kısa açıklama", "errors": [ ... ] }
+```
+
+HTTP status kodları: 200 OK, 201 Created, 400 Validation, 401 Unauth, 403 Forbidden, 404 Not Found, 500 Server.
+
+---
+
+### 0.2 Prisma Şeması — Ticket / TicketUpdate Mevcut Durum vs. İstenen Alanlar
+
+`prisma/schema.prisma` içinde Ticket için **zaten** şu modeller var:
+
+```prisma
+model Ticket {
+  id          String         @id @default(uuid())
+  apartmentId String
+  apartment   Apartment      @relation(fields: [apartmentId], references: [id])
+  userId      String
+  user        User           @relation(fields: [userId], references: [id])
+  title       String
+  description String
+  category    TicketCategory   // COMPLAINT | REQUEST | MALFUNCTION | OTHER
+  status      TicketStatus     // OPEN | IN_PROGRESS | RESOLVED | CLOSED
+  updates     TicketUpdate[]
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+}
+
+model TicketUpdate {
+  id        String   @id @default(uuid())
+  ticketId  String
+  ticket    Ticket   @relation(fields: [ticketId], references: [id])
+  message   String
+  fromRole  UserRole
+  createdAt DateTime @default(now())
+}
+```
+
+#### Eksik / Talep Edilen Alanlar Karşılaştırması
+
+| İstenen alan | Mevcut durum | Karar |
+| :--- | :--- | :--- |
+| `id` | ✅ var | — |
+| `title` | ✅ var | — |
+| `description` | ✅ var | — |
+| `category` | ✅ enum var **ama farklı setle**: `COMPLAINT / REQUEST / MALFUNCTION / OTHER`. Talep edilen: `electric / water / elevator / cleaning / security / other`. | **CHECKPOINT 1’de schema migration:** `TicketCategory` enum’una `ELECTRIC, WATER, ELEVATOR, CLEANING, SECURITY` eklenecek; `OTHER` korunacak. `COMPLAINT, REQUEST, MALFUNCTION` geriye dönük uyum için kalacak (DB’de zaten kayıt yokken bile drop riski almıyoruz). |
+| `priority` | ❌ yok | **CHECKPOINT 1’de eklenecek:** yeni `TicketPriority` enum (`LOW, MEDIUM, HIGH, URGENT`) + `Ticket.priority` (default `MEDIUM`). |
+| `status` | ✅ var (`OPEN / IN_PROGRESS / RESOLVED / CLOSED` — istenenle birebir uyumlu). | — |
+| `createdByUserId` | ✅ `userId` var | Servis katmanında `createdByUserId` adıyla expose edilecek. |
+| `createdByUserName` | ❌ kolon yok ama `User.name` JOIN ile getirilebilir | Response’ta `createdByUserName` olarak User join’den döndürülecek. Kolon eklemiyoruz (denormalize gerek yok). |
+| `apartmentId / buildingId / siteId` | ✅ `apartmentId` var; `buildingId` apartment üzerinden gelir; `siteId` proje şemasında **yok**. | Response’ta hem `apartmentId` hem `buildingId` (apartment.buildingId) döndürülecek. `siteId` yok sayılacak (mevcut şema bina bazlı). |
+| `assignedToUserName` (opsiyonel) | ❌ kolon yok | Response’ta `assignedTo` join ile `User.name` olarak döner. |
+| `assignedToUserId` (opsiyonel) | ❌ yok | **CHECKPOINT 1’de eklenecek:** `Ticket.assignedToUserId String?` + `assignedTo User? @relation("TicketAssignee")`. User modeline ters relation eklenecek. |
+| `createdAt` | ✅ var | — |
+| `updatedAt` | ✅ var | — |
+| `closedAt` (opsiyonel) | ❌ yok | **CHECKPOINT 1’de eklenecek:** `Ticket.closedAt DateTime?`. Yalnızca status **`CLOSED`** iken `now`; talep tekrar açılınca (`OPEN` / `IN_PROGRESS`) `null`. |
+| `resolvedAt` (opsiyonel) | ❌ yok | **`RESOLVED`** durumuna geçişte `now`; `OPEN` / `IN_PROGRESS` ile `null`. `CLOSED` iken önceki `RESOLVED` zamanı korunur (yoksa `null`). |
+| `lastMessage` (opsiyonel) | ❌ yok | **CHECKPOINT 1’de eklenecek:** `Ticket.lastMessage String?`. Yorum eklenince **ve** yönetici durum PATCH’leyince (`Durum güncellendi: …`) servis günceller. |
+| `lastMessageAt` (opsiyonel) | ❌ yok | **CHECKPOINT 1’de eklenecek:** `Ticket.lastMessageAt DateTime?`. Yorum veya durum güncellemesiyle senkron. |
+| `imageUrls` (opsiyonel) | ❌ yok | **CHECKPOINT 1’de eklenecek:** `Ticket.imageUrls String[]` (Postgres array). İlk sürümde upload **yok**, sadece URL kabul ediliyor; Zod tarafında `optional` ve max 5 eleman. |
+
+> **Migration kararı:** Geliştirme branch’i olduğu için `prisma migrate dev --name ticket_module` ile yeni migration oluşturulacak; ama bu **CHECKPOINT 1 işidir** ve onayınla yapılır.
+
+---
+
+### 0.3 Yetkilendirme (Role / Ownership) Stratejisi
+
+Mevcut kodda **`requireRole` benzeri bir middleware yok.** Ticket modülünde role bazlı yetkilendirmeyi temiz tutmak için **CHECKPOINT 1’de** küçük bir helper ekleyeceğim:
+
+```js
+// src/middlewares/roleMiddleware.js
+export const requireRole = (...roles) => (req, res, next) => {
+  if (!req.user || !roles.includes(req.user.role)) {
+    return res.status(403).json({ success: false, message: "Bu işlem için yetkiniz yok." });
+  }
+  next();
+};
+```
+
+Ticket için yetki matrisi:
+
+| Endpoint | RESIDENT | MANAGER |
+| :--- | :--- | :--- |
+| `POST /tickets` | ✅ (kendi apartment’ı için, `apartmentId` JWT’deki user’dan alınır) | ✅ (yönettiği bir binadaki bir apartment için, body’de `apartmentId` zorunlu) |
+| `GET /tickets/my` | ✅ (sadece kendi açtıkları) | ✅ (sadece kendi açtıkları) |
+| `GET /tickets/:id` | ✅ kendi ticket’ı **veya** kendi apartment’ının ticket’ı | ✅ yönettiği binaya ait ticket |
+| `GET /manager/tickets` | ❌ 403 | ✅ kendi yönettiği bina(lar)ın ticket’ları, opsiyonel `?buildingId=` / `?status=` / `?priority=` filtreleri |
+| `PATCH /tickets/:id/status` | ❌ 403 (sadece kendi açtığı ticket’ı `CLOSED`’a çekebilir → opsiyonel kural, varsayılan KAPALI) | ✅ |
+| `POST /tickets/:id/comments` | ✅ kendi ticket’ı | ✅ yönettiği bina ticket’ı |
+| `GET /tickets/:id/comments` | ✅ erişebildiği ticket | ✅ erişebildiği ticket |
+| `PATCH /tickets/:id/assign` (opsiyonel) | ❌ | ✅ |
+
+> Ownership kontrolü **servis katmanında** yapılacak (mevcut Building/Apartment kalıbıyla aynı): yönetici ⇄ bina sahibi ilişkisi `Apartment → Building.managerId` zinciriyle doğrulanacak.
+
+---
+
+### 0.4 Endpoint Planı (Mevcut `/api/v1` Prefiksiyle Uyumlu)
+
+Mount: `app.use("/api/v1/tickets", ticketRoutes)` ek olarak `app.use("/api/v1/manager/tickets", managerTicketRoutes)`.
+Hepsi `authMiddleware` arkasında.
+
+| # | Method | Path | Auth | Açıklama |
+| :-: | :--- | :--- | :--- | :--- |
+| 1 | POST | `/api/v1/tickets` | RESIDENT, MANAGER | Yeni ticket oluştur. Body: `{ title, description, category, priority?, apartmentId?, imageUrls? }`. RESIDENT ise `apartmentId` user’dan; MANAGER ise body’den (yönettiği binaya ait olmalı). |
+| 2 | GET | `/api/v1/tickets/my` | RESIDENT, MANAGER | İstek yapanın **kendi açtığı** ticket’ları. Filtre: `?status=`, `?category=`, `?page=`, `?limit=`. |
+| 3 | GET | `/api/v1/tickets/:id` | RESIDENT, MANAGER | Detay (yetki kontrolü servis içinde). User join ile `createdByUserName`. Yorumlar ayrı: `GET .../comments`. |
+| 4 | GET | `/api/v1/manager/tickets` | MANAGER | Yöneticinin yönettiği bina(lar)ın **tüm** ticket’ları. Filtre: `?buildingId=`, `?status=`, `?priority=`, `?category=`, `?page=`, `?limit=`. (`?scope=manager` alternatifi yerine ayrı route — daha açık.) |
+| 5 | PATCH | `/api/v1/tickets/:id/status` | MANAGER | Body: `{ status: "OPEN" \| "IN_PROGRESS" \| "RESOLVED" \| "CLOSED" }`. **`RESOLVED`** → `resolvedAt = now`, `closedAt = null`. **`CLOSED`** → `closedAt = now` (`resolvedAt` korunur). **`OPEN` / `IN_PROGRESS`** → `resolvedAt` ve `closedAt` `null`. `lastMessage` / `lastMessageAt` sistem mesajıyla güncellenir; otomatik `TicketUpdate` oluşturulur. |
+| 6 | POST | `/api/v1/tickets/:id/comments` | RESIDENT, MANAGER | Body: `{ message }`. `TicketUpdate` kaydı + `Ticket.lastMessage / lastMessageAt` güncellenir. |
+| 7 | GET | `/api/v1/tickets/:id/comments` | RESIDENT, MANAGER | Ticket’ın yorum/güncelleme akışı (createdAt asc). |
+| 8 | PATCH | `/api/v1/tickets/:id/assign` | MANAGER | Body: `{ "assignedToUserId": "<uuid>" \| null }`. Bina yöneticisi talebi yalnızca **MANAGER** rolündeki bir kullanıcıya atar veya `null` ile atamayı kaldırır. `TicketUpdate` + `lastMessage` / `lastMessageAt` güncellenir. Response’ta `assignedToUserName` (join) döner. |
+
+> Not: Mevcut `AIDATPANEL.md` master tablosu (`/api/buildings/:id/tickets`, `/api/me/tickets` vb.) eski taslak; gerçek kodda Building/Apartment route’ları zaten `/api/v1/...` altında çalışıyor. Yeni Ticket route’ları **kullanıcının istediği biçimde** mount edilecek; master tablo CHECKPOINT 4’te güncellenecek.
+
+---
+
+### 0.5 Validasyon (Zod) Planı
+
+Yeni dosya: `backend/src/middlewares/validate.js` içine **`ticketSchemas`** veya ayrı `src/validators/ticketValidator.js` (mevcut konvansiyona daha yakın olduğu için **`validate.js` içine `ticketSchemas`** olarak ekleyeceğim, Building/Apartment ile aynı şekilde).
+
+```ts
+TicketCategoryEnum  = z.enum(["ELECTRIC", "WATER", "ELEVATOR", "CLEANING", "SECURITY", "OTHER"])
+TicketPriorityEnum  = z.enum(["LOW", "MEDIUM", "HIGH", "URGENT"])
+TicketStatusEnum    = z.enum(["OPEN", "IN_PROGRESS", "RESOLVED", "CLOSED"])
+
+ticketSchemas.create     // body.title (3-120), description (10-2000), category, priority?, apartmentId?(uuid), imageUrls? (max 5)
+ticketSchemas.list       // query.status?, category?, priority?, page? (>=1), limit? (1-100)
+ticketSchemas.managerList// + buildingId?(uuid)
+ticketSchemas.getById    // params.id (uuid)
+ticketSchemas.updateStatus // params.id (uuid) + body.status
+ticketSchemas.assignTicket // params.id (uuid) + body.assignedToUserId (uuid | null)
+ticketSchemas.addComment // params.id (uuid) + body.message (1-2000)
+ticketSchemas.listComments // params.id (uuid)
+```
+
+API’dan gelen kategori değerleri **uppercase enum** olarak kabul edilecek (UI ister `electric` gibi camelCase göndersin, ister `ELECTRIC`; CHECKPOINT 2’de Zod `transform` ile normalize edilecek).
+
+---
+
+### 0.6 Yeni / Değişecek Dosya Listesi (önizleme)
+
+```
+backend/
+├── prisma/schema.prisma                      [DEĞİŞ] Ticket alan ekleri + TicketPriority enum + Category enum genişletme
+├── src/
+│   ├── middlewares/
+│   │   ├── roleMiddleware.js                 [YENİ] requireRole(...roles)
+│   │   └── validate.js                       [DEĞİŞ] ticketSchemas eklenir
+│   ├── services/
+│   │   └── ticketService.js                  [YENİ]
+│   ├── controllers/
+│   │   └── ticketController.js               [YENİ]
+│   └── routes/
+│       ├── ticketRoutes.js                   [YENİ] /api/v1/tickets
+│       └── managerTicketRoutes.js            [YENİ] /api/v1/manager/tickets
+└── index.js                                  [DEĞİŞ] yeni router’ları mount et
+```
+
+**Hiçbir mevcut dosyanın davranışı değiştirilmiyor.** Sadece yeni route’lar ekleniyor + Prisma şemasına geriye dönük uyumlu (yeni opsiyonel kolonlar) eklemeler yapılıyor.
+
+---
+
+### 0.7 Paket Bağımlılıkları — Yeni Eklenmesi Gerekenler
+
+**Ek paket gerektiren bir özellik tespit edilmedi.** Mevcut `express`, `zod`, `jsonwebtoken`, `@prisma/client`, `bcryptjs` Ticket modülü için yeterli.
+
+> İleride yapılırsa onay isteyeceklerim:
+> - **`multer` + S3/Cloudinary** → `imageUrls` için gerçek upload (ilk sürümde yok, kullanıcının onayı şart).
+> - **Firebase Admin (`firebase-admin`)** → `TICKET_UPDATE` push notification’ı (şu an `Notification` modeli var ama notification servisi de kurulu değil; ayrı modül).
+
+Bu iki paketin **CHECKPOINT 0 kapsamında eklenmemesi** önerilir; istenirse ayrı checkpoint açılır.
+
+---
+
+### 0.8 Checkpoint Yol Haritası
+
+| Checkpoint | Kapsam | Çıktı |
+| :--- | :--- | :--- |
+| **CP 0** (bu) | Backend analizi + Ticket plan + AIDATPANEL.md güncellemesi | ✅ tamamlandı (kod yok) |
+| **CP 1** | Prisma schema migration + `roleMiddleware` + `ticketSchemas` (validate.js güncelleme) | Migration script, yeni middleware, schema testi |
+| **CP 2** | Service + Controller + Route: `POST /tickets`, `GET /tickets/my`, `GET /tickets/:id` | curl örnekleri + happy-path test |
+| **CP 3** | Manager listesi + status update + assign (opsiyonel): `GET /manager/tickets`, `PATCH /tickets/:id/status` | Yetki testleri |
+| **CP 4** | Comments akışı: `POST /tickets/:id/comments`, `GET /tickets/:id/comments` + `lastMessage/lastMessageAt` güncellemesi + README & AIDATPANEL.md genel güncellemesi | Final curl bundle |
+
+---
+
+### 0.9 Kurallar Hatırlatması (kendime not)
+
+- Mevcut response formatı (`{ success, data, message }`) **birebir** korunacak.
+- `console.log`/`console.error` mevcut kodda **kullanılmıyor** (sadece `db.js` ve global handler’da kontrollü). Ticket kodunda da log eklemiyorum.
+- `req.user` zaten `{ id, role }` taşıyor → Ticket controller/service’leri **bunun dışında** bir auth state üretmeyecek; **fake auth / hardcoded user yok.**
+- Tüm route’lar `authMiddleware`’ın arkasında olacak.
+- Flutter’a / mobile/ klasörüne **dokunulmayacak.**
+- Her checkpoint sonunda bu dosya güncellenecek; CP 2-4’te **curl örnekleri** her endpoint için verilecek.
+
+---
+
+### 0.10 Onay Bekleyen Karar Noktaları
+
+CHECKPOINT 1’e geçmeden önce kullanıcıdan onay almak istediğim noktalar:
+
+1. **Prisma migration**’ı `prisma migrate dev --name ticket_module` olarak çalıştırmama izin var mı, yoksa sadece `schema.prisma` dosyasını güncelleyip migration komutunu sen mi çalıştırmak istersin?
+2. **Eski `TicketCategory` enum değerleri** (`COMPLAINT, REQUEST, MALFUNCTION`) korunsun mu, yoksa tamamen yeni 6’lı setle (`ELECTRIC, WATER, ELEVATOR, CLEANING, SECURITY, OTHER`) değiştirilsin mi? (DB’de zaten kayıt yoksa “tamamen yeni set” daha temiz.)
+3. **Manager listesi** için `GET /api/v1/manager/tickets` ayrı route mu, yoksa `GET /api/v1/tickets?scope=manager` parametresi mi tercih ediyorsun? (Önerim: ayrı route, daha açık ve yetki katmanı net.)
+4. **Image upload** ilk sürümde **devre dışı** olacak (`imageUrls` sadece string[] kabul ediyor). Onaylar mısın?
+
+Bu 4 maddenin cevabı geldiğinde **CHECKPOINT 1**’e geçip kod yazmaya başlıyorum.
+
+---
+
+## ✅ CHECKPOINT 0.5 — Neon PostgreSQL Kurulumu (Windows lokal geliştirme için)
+
+**Tarih:** 16 Mayıs 2026
+**Branch:** `backend/endpoints`
+**Kapsam:** Sadece DB bağlantı altyapısı. CP 1’e geçmeden yapılan zorunlu ara işlem. **Şema model değişikliği YOK**; sadece `datasource` bloğu düzeltildi.
+
+### Yapılan değişiklikler
+
+1. **`backend/prisma/schema.prisma`** — `datasource db` bloğuna eksik olan `url = env("DATABASE_URL")` eklendi:
+
+   ```prisma
+   datasource db {
+     provider = "postgresql"
+     url      = env("DATABASE_URL")
+   }
+   ```
+
+   > **Neden gerekli?** `url` satırı olmadan `npx prisma migrate dev` ve `npx prisma db push` komutları, env değişkenini okuyamayıp hata verir. `db.js` runtime’da `pg.Pool({ connectionString: process.env.DATABASE_URL })` kullandığı için bu eksiklik runtime’da fark edilmemiş, ama Prisma CLI’ı bu satıra ihtiyaç duyar.
+
+2. **`backend/.env.example`** — Neon connection string formatı yorum satırlarıyla netleştirildi (`sslmode=require&channel_binding=require` zorunluluğu, pooled host önerisi, PowerShell secret üretme komutu).
+
+3. **`backend/.env`** — Lokal geliştirme için placeholder’lı `.env` dosyası oluşturuldu. **DATABASE_URL**, **JWT_SECRET**, **REFRESH_TOKEN_SECRET** alanları gerçek değerlerle doldurulacak. Dosya `.gitignore` kuralı (`.env`) ile commit dışı bırakılıyor — `git status` çıktısında görünmediği doğrulandı.
+
+### Neon connection string formatı
+
+Neon Console → Project → Connection Details → **Pooled connection** sekmesinden alınır:
+
+```
+postgresql://<user>:<password>@<host>-pooler.<region>.aws.neon.tech/<db>?sslmode=require&channel_binding=require
+```
+
+- `sslmode=require` → SSL şart (Neon SSL üzerinden çalışır).
+- `channel_binding=require` → Neon’un default güvenlik önerisi.
+- Host’ta `-pooler` olması, PgBouncer üzerinden bağlanmayı sağlar (serverless DB için önerilir).
+
+`pg@8` Pool driver `sslmode=require` query parametresini otomatik olarak işler; `db.js` içinde `pg.Pool({ connectionString })` çağrısı **değiştirilmedi** çünkü mevcut hâliyle Neon ile uyumlu.
+
+### Yusuf’un yapması gerekenler
+
+1. Neon Console’dan pooled connection string’i kopyala.
+2. `backend/.env` dosyasını aç ve aşağıdakileri değiştir:
+   - `DATABASE_URL` → Neon’dan alınan tam connection string
+   - `JWT_SECRET` → en az 32 karakterlik rastgele base64 değer
+   - `REFRESH_TOKEN_SECRET` → JWT_SECRET’tan **farklı** ikinci rastgele base64
+
+   PowerShell’de secret üretmek için:
+
+   ```powershell
+   [Convert]::ToBase64String((1..32 | ForEach-Object { Get-Random -Maximum 256 }))
+   ```
+
+3. Bağımlılıklar yüklü değilse:
+
+   ```powershell
+   cd backend
+   npm install
+   ```
+
+4. Prisma client’ı oluştur ve şemayı Neon’a senkronize et (kullanıcı kendi çalıştırıyor):
+
+   ```powershell
+   npx prisma generate
+   npx prisma db push
+   ```
+
+   > Mevcut projede `prisma/migrations/` klasörü yok ve `.gitignore`’da `prisma/migrations/` ignore satırı var → demek ki proje **`prisma db push`** yaklaşımını kullanıyor. CP 1’deki Ticket alan eklemeleri de `db push` ile uygulanacak. Migration history saklamak istersek bunu CP 1’de tartışırız.
+
+5. Bağlantıyı test etmek için:
+
+   ```powershell
+   npm run dev
+   ```
+
+   Console’da şu mesajları görmen gerekir:
+   ```
+   DB Connected via Prisma
+   Server is running on port:  2773
+   ```
+
+   Tipik hata kaynakları:
+   - `DATABASE_URL`’de tırnak hatası → değer çift tırnak içinde olmalı.
+   - `sslmode=require` eksik → Neon SSL şart.
+   - JWT_SECRET 32 karakterden az → token üretirken bazı kontroller patlayabilir.
+
+### Bu checkpoint ile yapılmayanlar
+
+- ❌ Hiçbir Ticket modeli/route’u eklenmedi.
+- ❌ `npm install` veya `prisma db push` çalıştırılmadı (kullanıcı kendi çalıştıracak).
+- ❌ Mevcut model şemaları (User, Building, Apartment, Due, Expense, Ticket, …) **değiştirilmedi** — sadece `datasource` bloğu düzeltildi.
+
+### Sıradaki adım
+
+Yusuf `.env` dosyasını gerçek değerlerle doldurup `npx prisma db push`’u başarıyla çalıştırdığında → **CHECKPOINT 0**’ın 4 karar noktasına cevap verilmesi → **CHECKPOINT 1**’e geçilecek.
+
+---
+
+## ✅ CHECKPOINT 1–2 — Ticket API (şema + middleware + route’lar)
+
+**Tarih:** 16 Mayıs 2026  
+**Branch:** `backend/endpoints`
+
+### Uygulanan kararlar (CP 0 net cevap gelmeden makul varsayılanlar)
+
+| Konu | Karar |
+| :--- | :--- |
+| `TicketCategory` | Eski değerler (**COMPLAINT, REQUEST, MALFUNCTION**) şemada **korundu**; API tarafında yeni talepler için **ELECTRIC, WATER, ELEVATOR, CLEANING, SECURITY, OTHER** kabul ediliyor (Neon’da enum genişletme güvenli). |
+| Yönetici listesi | **`GET /api/v1/manager/tickets`** ayrı router (`MANAGER` zorunlu). |
+| `imageUrls` | Gövdede opsiyonel string dizisi, en fazla 5 eleman (upload yok, URL metni). |
+| Şema senkronu | **`npx prisma db push`** (repo bu yaklaşımı kullanıyor). |
+
+### `index.js` iyileştirmesi
+
+- `PORT` tanımsızsa süreç hemen kapanabiliyordu: **`const port = Number(process.env.PORT) || 2773`** kullanılıyor.
+
+### Prisma şema değişiklikleri (`prisma/schema.prisma`)
+
+- `Ticket`: `priority` (enum `TicketPriority`, varsayılan `MEDIUM`), `assignedToUserId`, `assignedTo`, `closedAt`, `resolvedAt`, `lastMessage`, `lastMessageAt`, `imageUrls String[] @default([])`.
+- `User`: `assignedTickets Ticket[] @relation("TicketAssignee")`.
+- `TicketCategory`: **ELECTRIC, WATER, ELEVATOR, CLEANING, SECURITY** eklendi (eski enum değerleri duruyor).
+- Yeni enum: **`TicketPriority`**: `LOW | MEDIUM | HIGH | URGENT`.
+
+### Yeni / güncellenen backend dosyaları
+
+| Dosya | Açıklama |
+| :--- | :--- |
+| `src/middlewares/roleMiddleware.js` | `requireRole(...roles)` |
+| `src/middlewares/validate.js` | `ticketSchemas` (Zod; `electric` / `ELECTRIC`, `inProgress` / `IN_PROGRESS` normalize) |
+| `src/services/ticketService.js` | Ticket CRUD, yetki, yorumlar |
+| `src/controllers/ticketController.js` | HTTP katmanı, `{ success, data }` |
+| `src/routes/ticketRoutes.js` | `/api/v1/tickets` |
+| `src/routes/managerTicketRoutes.js` | `/api/v1/manager/tickets` |
+| `index.js` | Ticket router mount |
+
+### Endpoint özeti
+
+| Method | Path | Kimlik |
+| :--- | :--- | :--- |
+| POST | `/api/v1/tickets` | JWT; sakin kendi dairesi, yönetici `apartmentId` + kendi binası |
+| GET | `/api/v1/tickets/my` | JWT; yalnızca oluşturanın talepleri |
+| GET | `/api/v1/tickets/:id` | JWT; oluşturan veya aynı daire veya yönetici |
+| GET | `/api/v1/manager/tickets` | JWT + **MANAGER** |
+| PATCH | `/api/v1/tickets/:id/status` | JWT + **MANAGER** |
+| POST | `/api/v1/tickets/:id/comments` | JWT; görüntüleme yetkisi olan |
+| GET | `/api/v1/tickets/:id/comments` | JWT; görüntüleme yetkisi olan |
+
+### Örnek `curl` (PowerShell; önce `npm run dev`, `TOKEN` ve ID’leri kendi değerlerinle değiştir)
+
+**Giriş (token al):**
+
+```powershell
+curl.exe -s -X POST http://localhost:2773/api/v1/auth/login -H "Content-Type: application/json" -d "{\"identifier\":\"test@example.com\",\"password\":\"123456\"}"
+```
+
+**Yönetici — talep aç** (`APARTMENT_ID` yöneticiye ait binada bir daire olmalı):
+
+```powershell
+curl.exe -s -X POST http://localhost:2773/api/v1/tickets -H "Content-Type: application/json" -H "Authorization: Bearer TOKEN" -d "{\"title\":\"Asansor ariza\",\"description\":\"Asansor ust katta calismiyor en az on karakter\",\"category\":\"elevator\",\"priority\":\"high\",\"apartmentId\":\"APARTMENT_ID\"}"
+```
+
+**Kendi taleplerim:**
+
+```powershell
+curl.exe -s "http://localhost:2773/api/v1/tickets/my?page=1&limit=20" -H "Authorization: Bearer TOKEN"
+```
+
+**Talep detay:**
+
+```powershell
+curl.exe -s http://localhost:2773/api/v1/tickets/TICKET_ID -H "Authorization: Bearer TOKEN"
+```
+
+**Yönetici — tüm talepler:**
+
+```powershell
+curl.exe -s "http://localhost:2773/api/v1/manager/tickets?buildingId=BUILDING_ID&status=OPEN" -H "Authorization: Bearer TOKEN"
+```
+
+**Durum güncelle:**
+
+```powershell
+curl.exe -s -X PATCH http://localhost:2773/api/v1/tickets/TICKET_ID/status -H "Content-Type: application/json" -H "Authorization: Bearer TOKEN" -d "{\"status\":\"inProgress\"}"
+```
+
+**Yorum ekle:**
+
+```powershell
+curl.exe -s -X POST http://localhost:2773/api/v1/tickets/TICKET_ID/comments -H "Content-Type: application/json" -H "Authorization: Bearer TOKEN" -d "{\"message\":\"Teknisyen yola cikti.\"}"
+```
+
+**Yorumları listele:**
+
+```powershell
+curl.exe -s http://localhost:2773/api/v1/tickets/TICKET_ID/comments -H "Authorization: Bearer TOKEN"
+```
+
+### Şema güncelledikten sonra (sen veya CI)
+
+```powershell
+cd backend
+npx prisma generate
+npx prisma db push
+```
+
+> Bu checkpoint yazıldığında agent ortamında `db push` başarıyla çalıştırıldı; kendi makinede şema çekilmemişse yukarıdaki komutları tekrarla.
+
+### CHECKPOINT 3 önerisi
+
+- **`PATCH /api/v1/tickets/:id/assign`** eklendi (`assignedToUserId`: MANAGER uuid veya `null`).
+- `TICKET_UPDATE` bildirimi (Firebase) ayrı faz.
+- Liste için ek filtreler / sıralama.

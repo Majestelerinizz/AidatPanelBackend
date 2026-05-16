@@ -32,7 +32,8 @@ model User {
 
   // Ortak
   notifications Notification[]
-  tickets       Ticket[]
+  tickets          Ticket[]
+  assignedTickets  Ticket[]       @relation("TicketAssignee")
   subscription  Subscription?
 
   @@index([apartmentId])
@@ -160,28 +161,49 @@ enum ExpenseCategory {
 }
 
 model Ticket {
-  id          String         @id @default(uuid())
-  apartmentId String
-  apartment   Apartment      @relation(fields: [apartmentId], references: [id])
-  userId      String
-  user        User           @relation(fields: [userId], references: [id])
-  title       String
-  description String
-  category    TicketCategory
-  status      TicketStatus   @default(OPEN)
-  updates     TicketUpdate[]
-  createdAt   DateTime       @default(now())
-  updatedAt   DateTime       @updatedAt
+  id               String           @id @default(uuid())
+  apartmentId      String
+  apartment        Apartment        @relation(fields: [apartmentId], references: [id])
+  userId           String
+  user             User             @relation(fields: [userId], references: [id])
+  title            String
+  description      String
+  category         TicketCategory
+  priority         TicketPriority   @default(MEDIUM)
+  status           TicketStatus     @default(OPEN)
+  assignedToUserId String?
+  assignedTo       User?            @relation("TicketAssignee", fields: [assignedToUserId], references: [id])
+  closedAt         DateTime?
+  resolvedAt       DateTime?
+  lastMessage      String?
+  lastMessageAt    DateTime?
+  imageUrls        String[]         @default([])
+  updates          TicketUpdate[]
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
 
   @@index([apartmentId])
   @@index([userId])
   @@index([status, createdAt])
+  @@index([assignedToUserId])
+}
+
+enum TicketPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
 }
 
 enum TicketCategory {
   COMPLAINT
   REQUEST
   MALFUNCTION
+  ELECTRIC
+  WATER
+  ELEVATOR
+  CLEANING
+  SECURITY
   OTHER
 }
 
